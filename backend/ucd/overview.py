@@ -32,9 +32,9 @@ async def dashboard(request: Request, caller: Annotated[Caller, permission("dash
 
     # A shared collector counts for an organization only once one of its devices reports through it.
     collectors = await many("""
-        SELECT c.kind, c.last_event_at,
+        SELECT c.kind,
                CASE WHEN c.organization_id IS NULL
-                    THEN (SELECT max(a.last_seen_at) FROM asset_agents a WHERE a.collector_id = c.id)
+                    THEN (SELECT max(a.last_event_at) FROM asset_agents a WHERE a.collector_id = c.id)
                     ELSE c.last_event_at END AS last_data_at
           FROM collectors c
          WHERE c.organization_id = %(org)s
@@ -55,14 +55,19 @@ async def dashboard(request: Request, caller: Annotated[Caller, permission("dash
     has_data = any(s["last_data_at"] for s in sources)
     endpoint_data = next(s for s in sources if s["key"] == "endpoints")["last_data_at"] is not None
 
+    # A connected agent is not yet a source: only events count as data.
+    wazuh = await one("""
+        SELECT coalesce(max(last_checked_at) > now() - interval '2 minutes', false) AS ok
+          FROM collectors WHERE kind = 'wazuh' AND organization_id IS NULL""")
     devices = await one("""
-        SELECT count(*) FILTER (WHERE status = 'active')  AS protected,
+        SELECT count(*) FILTER (WHERE status = 'active')  AS authorized,
                count(*) FILTER (WHERE status = 'pending') AS pending FROM assets""")
     links = await one("""
         SELECT count(DISTINCT a.id) FILTER (WHERE g.last_seen_at >  now() - interval '5 minutes') AS connected,
                count(DISTINCT a.id) FILTER (WHERE g.last_seen_at <= now() - interval '5 minutes'
                                                OR g.last_seen_at IS NULL) AS disconnected
-          FROM assets a JOIN asset_agents g ON g.asset_id = a.id WHERE a.status = 'active'""")
+          FROM assets a JOIN asset_agents g ON g.asset_id = a.id AND g.replaced_at IS NULL
+         WHERE a.status = 'active'""")
     alerts = await one("""
         SELECT count(*) AS open, count(*) FILTER (WHERE severity = 'critical') AS critical
           FROM alerts WHERE status IN ('new','investigating') AND NOT is_test""")
@@ -88,7 +93,7 @@ async def dashboard(request: Request, caller: Annotated[Caller, permission("dash
     return {
         "generated_at": now,
         "sources": sources,
-        "devices": {**devices, **(links if endpoint_data else {"connected": None, "disconnected": None})},
+        "devices": {**devices, **(links if wazuh["ok"] else {"connected": None, "disconnected": None})},
         "alerts": alerts if has_data else None,
         "vulnerabilities": vulnerabilities if endpoint_data else None,
         "incidents": incidents,
@@ -99,6 +104,7 @@ async def dashboard(request: Request, caller: Annotated[Caller, permission("dash
             {"name": "Database", "ok": True},  # this answer came from it
             {"name": "Sessions", "ok": sessions_ok},
             {"name": "Sign-in service", "ok": await request.app.state.oidc.healthy()},
+            {"name": "Device connections", "ok": wazuh["ok"]},
         ],
     }
 

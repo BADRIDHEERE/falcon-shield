@@ -63,6 +63,12 @@ section { display: grid; gap: 12px; min-width: 0; }
 .notice.good { background: var(--good-bg); }
 .notice .row { width: 100%; }
 
+.command { width: 100%; min-width: 0; display: grid; gap: 6px; }
+.command .row { justify-content: space-between; }
+pre { margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); white-space: pre-wrap; }
+td > .notice { margin: 2px 0; }
+td.end .row { justify-content: end; flex-wrap: nowrap; }
+
 .figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .figure { background: var(--card); padding: 16px 18px; min-height: 116px; display: grid; align-content: start; gap: 4px; }
 .figure h2 { font-size: 14px; font-weight: 500; color: var(--soft); }

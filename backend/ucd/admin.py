@@ -2,6 +2,8 @@
 
 python -m ucd.admin migrate                     create or update the database
 python -m ucd.admin first-admin you@example.com  one-time link for the first Super Administrator
+python -m ucd.admin wazuh-certs                 certificates for the built-in Wazuh (needs root)
+python -m ucd.admin wazuh-setup                 limited Wazuh accounts for the UCD services
 """
 
 import argparse
@@ -15,7 +17,7 @@ import psycopg
 from psycopg import sql
 
 MIGRATIONS = pathlib.Path(os.environ.get("UCD_MIGRATIONS", "/app/migrations"))
-SERVICE_ROLES = ("api", "platform")  # the others get a password when their service is built
+SERVICE_ROLES = ("api", "platform", "ingest")  # the others get a password when their service is built
 
 
 def secret(name: str) -> str:
@@ -81,13 +83,37 @@ async def first_admin(email: str) -> None:
         await db.close()
 
 
+def wazuh_certs() -> None:
+    from . import wazuh_setup
+
+    address = os.environ.get("UCD_AGENT_ADDRESS") or "localhost"
+    wazuh_setup.certificates(address, pathlib.Path("/certs"))
+
+
+def wazuh_accounts() -> None:
+    from . import wazuh_setup
+
+    wazuh_setup.accounts(
+        os.environ.get("UCD_WAZUH_URL", "https://wazuh:55000"),
+        os.environ.get("UCD_WAZUH_CA", "/run/wazuh-ca/root-ca.pem"),
+        secret("wazuh_admin_password"),
+        {"ucd-enroll": secret("ucd_wazuh_password_enroll"), "ucd-collect": secret("ucd_wazuh_password_collect")},
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     commands = p.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate")
     commands.add_parser("first-admin").add_argument("email")
+    commands.add_parser("wazuh-certs")
+    commands.add_parser("wazuh-setup")
     args = p.parse_args()
     if args.command == "migrate":
         migrate()
+    elif args.command == "wazuh-certs":
+        wazuh_certs()
+    elif args.command == "wazuh-setup":
+        wazuh_accounts()
     else:
         asyncio.run(first_admin(args.email))

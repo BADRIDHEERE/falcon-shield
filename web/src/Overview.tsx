@@ -6,7 +6,7 @@ type State = "not_connected" | "waiting" | "receiving" | "silent";
 type Dashboard = {
   generated_at: string;
   sources: { key: string; name: string; state: State; last_data_at: string | null }[];
-  devices: { protected: number; pending: number; connected: number | null; disconnected: number | null };
+  devices: { authorized: number; pending: number; connected: number | null; disconnected: number | null };
   alerts: { open: number; critical: number } | null;
   vulnerabilities: { open: number; known_exploited: number } | null;
   incidents: { open: number; closed: number };
@@ -17,7 +17,7 @@ type Dashboard = {
 };
 
 const STATES: Record<State, string> = {
-  not_connected: "Not connected", waiting: "Waiting for first data", receiving: "Receiving", silent: "Stopped reporting",
+  not_connected: "Not connected", waiting: "Waiting for events", receiving: "Receiving", silent: "Stopped reporting",
 };
 
 export function Overview({ org }: { org: Organization }) {
@@ -25,6 +25,7 @@ export function Overview({ org }: { org: Organization }) {
   if (!d) return error ? <Notice kind="bad">{error.message}</Notice> : <p className="muted">Loading…</p>;
 
   const connected = d.sources.filter((s) => s.state !== "not_connected").length;
+  const delivering = d.sources.some((s) => s.last_data_at);
   const silent = d.sources.filter((s) => s.state === "silent");
   return (
     <>
@@ -34,16 +35,16 @@ export function Overview({ org }: { org: Organization }) {
       </div>
       {error && <Notice kind="bad">These numbers are not being updated. {error.message}</Notice>}
       {silent.length > 0 && <Notice kind="bad">Stopped reporting: {silent.map((s) => s.name).join(", ")}. New threats there would not be seen.</Notice>}
-      {connected === 0 && (
+      {!delivering && (
         <Notice kind="info">
-          <strong>Nothing is being monitored yet.</strong> No data source is connected to {org.name}, so
-          this page cannot tell you whether it is safe.
+          <strong>Nothing is being monitored yet.</strong> {connected === 0 ? "No data source is connected to" : "Devices have joined, but no security events have arrived from"}
+          {" "}{org.name}, so this page cannot tell you whether it is safe.
         </Notice>
       )}
 
       <section className="figures" aria-label="Key figures">
-        <Figure name="Protected devices" value={d.devices.protected}
-          note={d.devices.pending ? `${d.devices.pending} waiting for authorization` : "Authorized by an administrator"} />
+        <Figure name="Authorized devices" value={d.devices.authorized}
+          note={d.devices.pending ? `${d.devices.pending} waiting for authorization` : "Allowed to be monitored"} />
         <Figure name="Connected now" value={d.devices.connected}
           note={d.devices.disconnected ? `${d.devices.disconnected} not reporting` : "Seen in the last 5 minutes"}
           bad={!!d.devices.disconnected} />

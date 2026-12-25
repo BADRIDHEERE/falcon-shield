@@ -7,6 +7,7 @@ Use a fresh, throwaway installation: it creates the first Super Administrator.
 
 import os
 import re
+import shlex
 import subprocess
 import time
 
@@ -15,12 +16,36 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 APP = "https://localhost:8443"
+INSTALL = os.environ.get("UCD_INSTALL_AGENT")  # 1 = install the agent on this very computer
 SHOTS = os.environ.get("UCD_SCREENSHOTS")
 PASSWORD = "correct horse battery staple 9"
 
 
 def compose(*args):
     return subprocess.run(["docker", "compose", *args], capture_output=True, text=True, check=True).stdout
+
+
+def agent(name, env):
+    """A separate machine with the real Wazuh agent. It reaches UCD the way this computer does."""
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    args = [x for k, v in env.items() for x in ("-e", f"{k}={v}")]
+    subprocess.run(["docker", "run", "-d", "--name", name, "--network", "host", *args, "wazuh/wazuh-agent:5.0.0"],
+                   check=True, capture_output=True)  # fmt: skip
+
+
+def agent_log(name, text):
+    for _ in range(40):
+        out = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+        if text in out.stdout + out.stderr:
+            return True
+        time.sleep(0.5)
+    raise AssertionError((out.stdout + out.stderr)[-3000:])
+
+
+@pytest.fixture(autouse=True)
+def no_leftover_agents():
+    yield
+    subprocess.run(["docker", "rm", "-f", "ucd-e2e-agent", "ucd-e2e-stranger"], capture_output=True)
 
 
 class Person:
@@ -122,7 +147,7 @@ def test_whole_path(browser):
     admin.accept()
     p = admin.page
     expect(p.get_by_text("Nothing is being monitored yet.")).to_be_visible()
-    assert p.locator(".figure.unknown").count() == 4
+    assert p.locator(".figure.unknown").count() == 3
     admin.shot("overview-dark")
     p.emulate_media(color_scheme="light")
     admin.shot("overview")
@@ -173,7 +198,57 @@ def test_whole_path(browser):
     admin.one_time_code()
     expect(p.get_by_role("heading", name="Members", exact=True)).to_be_visible()
 
-    # 7. Removing a person works at once
+    # 7. A real machine joins. Nothing is claimed before that, and a stranger is refused.
+    p.get_by_role("link", name="Devices").click()
+    p.get_by_label("Name", exact=True).fill("Lab server")
+    p.get_by_label("System").select_option("linux")
+    p.get_by_label("This is a test machine").check()
+    p.get_by_role("button", name="Register device").click()
+    device = p.get_by_role("row", name=re.compile("Lab server"))
+    expect(device.get_by_text("Needs authorization")).to_be_visible()
+    expect(device.get_by_role("button", name="Connect")).to_have_count(0)
+    device.get_by_role("button", name="Authorize").click()
+    p.get_by_role("button", name="Yes, authorize it").click()
+    device.get_by_role("button", name="Connect").click()
+    expect(device.get_by_text("Waiting for the device")).to_be_visible()
+    command = p.get_by_label("Command for Ubuntu, Debian").inner_text()
+    admin.shot("devices-connect")
+    code = dict(w.split("=", 1) for w in shlex.split(command) if w.startswith("WAZUH_"))
+    if INSTALL:
+        subprocess.run(["bash", "-c", command], check=True)
+    else:
+        agent("ucd-e2e-agent", code)
+    expect(p.get_by_text("Lab server has joined.")).to_be_visible(timeout=60_000)
+    expect(device.get_by_text("Connected")).to_be_visible(timeout=60_000)
+    admin.shot("devices")
+
+    agent("ucd-e2e-stranger", code | {"WAZUH_AGENT_NAME": "stranger"})
+    assert agent_log("ucd-e2e-stranger", "has no uses left")
+    keys = compose("exec", "-T", "wazuh", "cat", "/etc/wazuh-manager/client.keys")
+    assert code["WAZUH_AGENT_NAME"] in keys and "stranger" not in keys
+
+    p.get_by_role("link", name="Overview").click()
+    expect(p.get_by_text("no security events have arrived")).to_be_visible()
+    admin.shot("overview-connected")
+
+    analyst.page.get_by_role("link", name="Devices").click()
+    expect(analyst.page.get_by_text("Lab server")).to_be_visible()
+    for button in ("Register device", "Retire", "Reconnect"):
+        expect(analyst.page.get_by_role("button", name=button)).to_have_count(0)
+
+    p.get_by_role("link", name="Devices").click()
+    device.get_by_role("button", name="Retire").click()
+    p.get_by_role("button", name="Retire Lab server").click()
+    expect(p.get_by_role("heading", name="Retired")).to_be_visible()
+    for _ in range(60):
+        if not compose("exec", "-T", "wazuh", "cat", "/etc/wazuh-manager/client.keys").strip():
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError("the retired agent is still in Wazuh")
+
+    # 8. Removing a person works at once
+    p.get_by_role("link", name="Members").click()
     row = p.get_by_role("row", name=re.compile("ben@example.test"))
     row.get_by_role("button", name="Remove").click()
     row.get_by_role("button", name=re.compile("^Remove ")).click()
@@ -181,7 +256,7 @@ def test_whole_path(browser):
     analyst.page.reload()
     expect(analyst.page.get_by_role("heading", name="No access yet")).to_be_visible()
 
-    # 8. Ending a session in Keycloak ends it here too
+    # 9. Ending a session in Keycloak ends it here too
     compose("exec", "-T", "keycloak", "bash", "-c", """
         k=/opt/keycloak/bin/kcadm.sh; c=/tmp/kcadm.config
         $k config credentials --config $c --server http://localhost:8080 --realm master \
@@ -191,7 +266,7 @@ def test_whole_path(browser):
     p.reload()
     expect(p.get_by_role("heading", name="Sign in")).to_be_visible()
 
-    # 9. What must stay hidden is hidden, and the pages broke no security policy
+    # 10. What must stay hidden is hidden, and the pages broke no security policy
     get = root.page.request.get
     assert get("https://localhost:8444/admin/").status == 404
     assert get("https://localhost:8444/realms/master/account").status == 404

@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { api, ApiError, type Me, type Organization, setCsrf, signIn } from "./api";
 import { Audit } from "./Audit";
+import { Devices } from "./Devices";
 import { Members } from "./Members";
 import { Organizations } from "./Organizations";
 import { Overview } from "./Overview";
@@ -139,6 +140,7 @@ function Shell({ me, path, go }: { me: Me; path: string; go: (to: string) => voi
 
   const pages: { path: string; name: string; show: boolean; view: (o: Organization) => ReactNode }[] = [
     { path: "/", name: "Overview", show: !!org, view: (o) => <Overview org={o} /> },
+    { path: "/devices", name: "Devices", show: !!org, view: (o) => <Devices org={o} me={me} /> },
     { path: "/members", name: "Members", show: !!org, view: (o) => <Members org={o} me={me} /> },
     { path: "/audit", name: "Audit log", show: can("audit.view"), view: (o) => <Audit org={o} /> },
   ];

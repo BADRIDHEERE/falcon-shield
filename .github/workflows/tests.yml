@@ -51,5 +51,19 @@ jobs:
       - run: ./start.sh
       - run: pip install pytest playwright pyotp && playwright install --with-deps chromium
       - run: pytest e2e
+        env: { UCD_INSTALL_AGENT: "1" } # joins this very machine, with the command UCD shows
       - if: failure()
         run: docker compose logs --tail 200
+
+  # Windows and macOS runners cannot run UCD itself. This proves that the command UCD shows
+  # downloads, installs and configures the agent there.
+  install:
+    strategy: { fail-fast: false, matrix: { os: [windows, macos] } }
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+      - run: pip install --require-hashes -r backend/requirements.lock
+      - run: python e2e/install_command.py ${{ matrix.os }}

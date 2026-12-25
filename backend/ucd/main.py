@@ -11,11 +11,12 @@ from psycopg_pool import PoolTimeout
 from valkey.asyncio import Valkey
 from valkey.exceptions import ValkeyError
 
-from . import auth, overview, people
+from . import auth, devices, overview, people
 from .config import Settings, settings
 from .db import Database
 from .oidc import Oidc
 from .sessions import Sessions
+from .wazuh import Wazuh
 
 log = logging.getLogger("ucd")
 
@@ -30,7 +31,7 @@ DATABASE_ERRORS = {
 }
 
 
-def create_app(s: Settings | None = None, *, oidc: Oidc | None = None) -> FastAPI:
+def create_app(s: Settings | None = None, *, oidc: Oidc | None = None, wazuh: Wazuh | None = None) -> FastAPI:
     s = s or settings()
 
     @asynccontextmanager
@@ -41,14 +42,16 @@ def create_app(s: Settings | None = None, *, oidc: Oidc | None = None) -> FastAP
         )  # fmt: skip
         app.state.settings, app.state.db = s, Database(s)
         app.state.oidc, app.state.sessions = oidc or Oidc(s), Sessions(s, valkey)
+        app.state.wazuh = wazuh or Wazuh(s.wazuh_url, "ucd-enroll", s.wazuh_password_enroll, s.wazuh_ca)
         await app.state.db.open()
         yield
         await app.state.db.close()
         await app.state.oidc.close()
+        await app.state.wazuh.close()
         await valkey.aclose()
 
     app = FastAPI(title="Unified Cyber Defense", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    for module in (auth, people, overview):
+    for module in (auth, people, overview, devices):
         app.include_router(module.router)
 
     def answer(status: int, code: str, message: str) -> JSONResponse:

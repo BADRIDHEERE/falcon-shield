@@ -1,14 +1,17 @@
-"""Runs the real app against a real PostgreSQL and Valkey. Only Keycloak is replaced,
-by a small issuer that signs tokens with its own key.
+"""Runs the real app against a real PostgreSQL and Valkey. Keycloak is replaced by a small
+issuer that signs tokens with its own key, and Wazuh by a copy of the few answers UCD uses.
+The browser test in e2e uses the real ones.
 
     UCD_TEST_DSN     superuser on a throwaway PostgreSQL 18 server with trust login
     UCD_TEST_VALKEY  host:port of a throwaway Valkey
 """
 
+import json
 import os
 import pathlib
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import jwt
@@ -21,6 +24,7 @@ from psycopg.conninfo import conninfo_to_dict
 from ucd.config import Settings
 from ucd.main import create_app
 from ucd.oidc import Oidc
+from ucd.wazuh import Wazuh
 
 DSN = os.environ["UCD_TEST_DSN"]
 VALKEY = os.environ.get("UCD_TEST_VALKEY", "localhost:6379").split(":")
@@ -57,6 +61,61 @@ class Issuer:
         return httpx.Response(200, json={"id_token": self.sign(**self.claims), "refresh_token": "r1"})
 
 
+class WazuhServer:
+    """Answers like the Wazuh 5.0 server API, with its status codes and body shapes."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.agents: list[dict] = []
+        self.codes: dict[str, dict] = {}
+        self.down = False
+        self.valid = "t0"
+        self.sign_ins = 0
+
+    def join(self, name, enrolled=None, seen="now"):
+        now = datetime.now(UTC).replace(microsecond=0)
+        number = f"{len(self.agents) + 1:03}-{uuid.uuid4().hex[:6]}"
+        self.agents.append({
+            "id": number, "name": name, "version": "v5.0.0", "status": "active", "ip": "10.0.0.9",
+            "dateAdd": (enrolled or now).isoformat(), "os": {"name": "Ubuntu", "version": "24.04"},
+        } | ({"lastKeepAlive": now.isoformat()} if seen else {}))  # fmt: skip
+        return number
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("down")
+        path, query = request.url.path, request.url.params
+        if path == "/security/user/authenticate":
+            self.sign_ins += 1
+            self.valid = f"t{self.sign_ins}"
+            return httpx.Response(200, text=self.valid)
+        if request.headers["authorization"] != f"Bearer {self.valid}":
+            return httpx.Response(401, json={"title": "Unauthorized"})
+        items = []
+        if path == "/agents" and request.method == "GET":
+            start = int(query["offset"])
+            items = self.agents[start : start + int(query["limit"])]
+        elif path == "/agents":
+            assert query["status"] == "all" and query["older_than"] == "0s"
+            gone = query["agents_list"].split(",")
+            self.agents = [a for a in self.agents if a["id"] not in gone]
+        elif request.method == "POST":
+            body, code = json.loads(request.content), uuid.uuid4().hex
+            expires = datetime.now(UTC) + timedelta(seconds=int(body["ttl"][:-1]))
+            self.codes[code] = body
+            data = {"id": code, "token": "eyJ" + code, "address": body["address"], "expires": expires.isoformat()}
+            return httpx.Response(200, json={"data": data, "error": 0})
+        else:
+            del self.codes[path.rsplit("/", 1)[1]]
+        data = {"affected_items": items, "total_affected_items": len(self.agents)}
+        return httpx.Response(200, json={"data": data, "error": 0})
+
+    def client(self) -> Wazuh:
+        return Wazuh("https://wazuh", "u", "p", "", httpx.MockTransport(self.handle))
+
+
 def su(sql, args=None, org=""):
     with psycopg.connect(DSN, dbname=DB) as c:
         c.execute("SET search_path = ucd")
@@ -91,14 +150,20 @@ def issuer(config):
 
 
 @pytest.fixture(scope="session")
-async def app(config, issuer):
-    app = create_app(config, oidc=Oidc(config, httpx.MockTransport(issuer.handle)))
+def wazuh():
+    return WazuhServer()
+
+
+@pytest.fixture(scope="session")
+async def app(config, issuer, wazuh):
+    app = create_app(config, oidc=Oidc(config, httpx.MockTransport(issuer.handle)), wazuh=wazuh.client())
     async with app.router.lifespan_context(app):
         yield app
 
 
 @pytest.fixture(autouse=True)
-def reset(issuer):
+def reset(issuer, wazuh):
+    wazuh.reset()
     issuer.claims, issuer.refresh_status, issuer.down = {}, 200, False
 
 

@@ -29,9 +29,11 @@ services:
       UCD_PUBLIC_URL: https://localhost:8443
       UCD_OIDC_ISSUER: https://localhost:8444/realms/ucd
       UCD_OIDC_INTERNAL: http://keycloak:8080/realms/ucd
+      UCD_AGENT_ADDRESS: ${UCD_AGENT_ADDRESS:-localhost}
       UCD_PROXY_IPS: "*" # only the web service can reach this container from outside
-    secrets: [ucd_oidc_client_secret, ucd_db_password_api, ucd_db_password_platform, ucd_valkey_password, ucd_token_key]
-    networks: [front, data]
+    secrets: [ucd_oidc_client_secret, ucd_db_password_api, ucd_db_password_platform, ucd_valkey_password, ucd_token_key, ucd_wazuh_password_enroll]
+    volumes: ["wazuh_ca:/run/wazuh-ca:ro"]
+    networks: [front, data, wazuh]
     read_only: true
     cap_drop: [ALL]
     healthcheck:
@@ -47,11 +49,79 @@ services:
     image: ucd-api
     build: { context: ., dockerfile: deploy/api.Dockerfile }
     command: ["python", "-m", "ucd.admin", "migrate"]
-    secrets: [postgres_password, ucd_db_password_api, ucd_db_password_platform]
+    secrets: [postgres_password, ucd_db_password_api, ucd_db_password_platform, ucd_db_password_ingest]
     networks: [data]
     read_only: true
     cap_drop: [ALL]
     depends_on: { postgres: { condition: service_healthy } }
+
+  collect: # links Wazuh agents to registered devices
+    <<: *hardened
+    image: ucd-api
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    command: ["python", "-m", "ucd.collect"]
+    secrets: [ucd_db_password_ingest, ucd_wazuh_password_collect]
+    volumes: ["wazuh_ca:/run/wazuh-ca:ro"]
+    networks: [data, wazuh]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.stat('/tmp/alive').st_mtime < 60"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      wazuh-setup: { condition: service_completed_successfully }
+
+  wazuh-certs: # runs once at every start, then stops
+    image: ucd-api
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    command: ["python", "-m", "ucd.admin", "wazuh-certs"]
+    environment: { UCD_AGENT_ADDRESS: "${UCD_AGENT_ADDRESS:-localhost}" }
+    user: "0"
+    volumes: ["wazuh_ca_key:/certs/private", "wazuh_ca:/certs/public", "wazuh_own_ca:/certs/own", "wazuh_certs:/certs/server"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+
+  wazuh: # the agents on the devices talk to this service, on port 1517
+    <<: *hardened
+    image: wazuh/wazuh-manager:5.0.0 # keep equal to AGENT in backend/ucd/devices.py
+    hostname: wazuh
+    environment: { UCD_AGENT_ADDRESS: "${UCD_AGENT_ADDRESS:-localhost}" } # a new address needs a restart: new certificate
+    # Open to other computers only after ./start.sh was given this server's address.
+    ports: ["${UCD_AGENT_BIND:-127.0.0.1}:1517:1517"]
+    secrets: [wazuh-credentials]
+    volumes:
+      - wazuh_etc:/etc/wazuh-manager
+      - wazuh_certs:/etc/wazuh-manager/certs
+      - wazuh_own_ca:/etc/wazuh-manager/ca # Wazuh closes this folder to everyone else
+      - wazuh_api:/var/wazuh-manager/api/configuration
+      - wazuh_queue:/var/wazuh-manager/queue
+      - wazuh_logs:/var/wazuh-manager/logs
+      - wazuh_groups:/var/wazuh-manager/var/multigroups
+      - ./deploy/wazuh/ucd.sh:/entrypoint-scripts/ucd.sh:ro
+    networks: [agents, wazuh]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/55000 4<>/dev/tcp/127.0.0.1/1517"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    depends_on: { wazuh-certs: { condition: service_completed_successfully } }
+
+  wazuh-setup: # runs once at every start, then stops
+    image: ucd-api
+    build: { context: ., dockerfile: deploy/api.Dockerfile }
+    command: ["python", "-m", "ucd.admin", "wazuh-setup"]
+    secrets: [wazuh_admin_password, ucd_wazuh_password_enroll, ucd_wazuh_password_collect]
+    volumes: ["wazuh_ca:/run/wazuh-ca:ro"]
+    networks: [wazuh]
+    read_only: true
+    cap_drop: [ALL]
+    depends_on: { wazuh: { condition: service_healthy } }
 
   keycloak:
     <<: *hardened
@@ -120,10 +190,21 @@ services:
 networks:
   front: {}
   data: { internal: true } # databases have no route to the internet
+  wazuh: { internal: true } # the Wazuh API, for UCD only
+  agents: {}
 
 volumes:
   postgres: {}
   caddy: {}
+  wazuh_ca_key: {} # whoever has this key can pretend to be the server to every device
+  wazuh_ca: {}
+  wazuh_own_ca: {}
+  wazuh_certs: {}
+  wazuh_etc: {}
+  wazuh_api: {}
+  wazuh_queue: {}
+  wazuh_logs: {}
+  wazuh_groups: {}
 
 secrets:
   postgres_password: { file: ./secrets/postgres_password }
@@ -132,5 +213,10 @@ secrets:
   ucd_oidc_client_secret: { file: ./secrets/ucd_oidc_client_secret }
   ucd_db_password_api: { file: ./secrets/ucd_db_password_api }
   ucd_db_password_platform: { file: ./secrets/ucd_db_password_platform }
+  ucd_db_password_ingest: { file: ./secrets/ucd_db_password_ingest }
+  ucd_wazuh_password_enroll: { file: ./secrets/ucd_wazuh_password_enroll }
+  ucd_wazuh_password_collect: { file: ./secrets/ucd_wazuh_password_collect }
+  wazuh_admin_password: { file: ./secrets/wazuh_admin_password }
+  wazuh-credentials: { file: ./secrets/wazuh-credentials }
   ucd_valkey_password: { file: ./secrets/ucd_valkey_password }
   ucd_token_key: { file: ./secrets/ucd_token_key }

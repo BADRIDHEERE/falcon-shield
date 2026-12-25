@@ -18,6 +18,11 @@ MATRIX = {
     ("GET", "/api/orgs/{org_id}/invitations"): ADMIN,
     ("POST", "/api/orgs/{org_id}/invitations"): ADMIN,
     ("DELETE", "/api/orgs/{org_id}/invitations/{invitation_id}"): ADMIN,
+    ("GET", "/api/orgs/{org_id}/devices"): EVERYONE,
+    ("POST", "/api/orgs/{org_id}/devices"): ADMIN,
+    ("POST", "/api/orgs/{org_id}/devices/{device_id}/authorize"): ADMIN,
+    ("POST", "/api/orgs/{org_id}/devices/{device_id}/enrollment"): ADMIN,
+    ("POST", "/api/orgs/{org_id}/devices/{device_id}/retire"): ADMIN,
     ("GET", "/api/orgs/{org_id}/audit"): AUDIT,
     ("GET", "/api/orgs/{org_id}/audit/verify"): AUDIT,
 }
@@ -34,6 +39,8 @@ PUBLIC = {
 }  # fmt: skip
 BODIES = {
     "/api/orgs/{org_id}/invitations": lambda: {"email": f"{uuid.uuid4().hex}@example.test", "role": "analyst"},
+    "/api/orgs/{org_id}/devices": lambda: {"name": "PC", "kind": "linux"},
+    "/api/orgs/{org_id}/devices/{device_id}/authorize": lambda: {"may_monitor": True},
     "/api/orgs/{org_id}/members/{user_id}": lambda: {"role": "analyst"},
     "/api/platform/organizations": lambda: {"name": "N", "slug": "n" + uuid.uuid4().hex[:9], "admin_email": "a@b.test"},
     "/api/platform/organizations/{target_id}": lambda: {"status": "active"},
@@ -187,13 +194,13 @@ async def test_dashboard_never_shows_numbers_without_a_source(make_org):
     d = (await people["read_only"].http.get(f"/api/orgs/{org}/dashboard")).json()
     assert {s["state"] for s in d["sources"]} == {"not_connected"}
     assert d["alerts"] is d["vulnerabilities"] is d["risk"] is d["recent_alerts"] is None
-    assert d["devices"] == {"protected": 0, "pending": 0, "connected": None, "disconnected": None}
+    assert d["devices"] == {"authorized": 0, "pending": 0, "connected": None, "disconnected": None}
 
 
 async def test_dashboard_counts_real_rows(make_org):
     org, people = await make_org()
     other, _ = await make_org()
-    col = su("INSERT INTO collectors (kind,name) VALUES ('wazuh','w') RETURNING id")[0][0]
+    col = su("UPDATE collectors SET last_checked_at=now() WHERE name='Built-in Wazuh' RETURNING id")[0][0]
     for o, seen in ((org, "1 minute"), (org, "1 hour"), (other, "1 minute")):
         asset = su(
             "INSERT INTO assets (organization_id,kind,name,status,authorized_by,authorized_at)"
@@ -201,7 +208,20 @@ async def test_dashboard_counts_real_rows(make_org):
             " WHERE organization_id=%s LIMIT 1 RETURNING id", (o,), o)[0][0]  # fmt: skip
         su("INSERT INTO asset_agents (organization_id,asset_id,collector_id,external_agent_id,last_seen_at)"
            " VALUES (%s,%s,%s,%s,now()-%s::interval)", (o, asset, col, uuid.uuid4().hex, seen))  # fmt: skip
-    d = (await people["analyst"].http.get(f"/api/orgs/{org}/dashboard")).json()
-    assert d["devices"] == {"protected": 2, "pending": 0, "connected": 1, "disconnected": 1}
+
+    async def dashboard():
+        return (await people["analyst"].http.get(f"/api/orgs/{org}/dashboard")).json()
+
+    d = await dashboard()
+    assert d["devices"] == {"authorized": 2, "pending": 0, "connected": 1, "disconnected": 1}
+    # Connected, but no events yet: "0 alerts" would be a claim nobody checked.
+    assert {s["key"]: s["state"] for s in d["sources"]}["endpoints"] == "waiting"
+    assert d["alerts"] is d["vulnerabilities"] is None
+
+    su("UPDATE asset_agents SET last_event_at=now() WHERE organization_id=%s", (org,), org)
+    d = await dashboard()
     assert {s["key"]: s["state"] for s in d["sources"]}["endpoints"] == "receiving"
     assert d["alerts"] == {"open": 0, "critical": 0} and d["risk"] is None
+
+    su("UPDATE collectors SET last_checked_at=now()-interval '1 hour'")
+    assert (await dashboard())["devices"]["connected"] is None

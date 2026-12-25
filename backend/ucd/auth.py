@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api/auth", tags=["sign-in"])
 SESSION_COOKIE = "__Host-ucd_session"
 LOGIN_COOKIE = "__Host-ucd_login"
 COOKIE = {"secure": True, "httponly": True, "samesite": "lax", "path": "/"}
-RETURN_PATHS = ("/", "/invite", "/members", "/organizations")
+RETURN_PATHS = ("/", "/devices", "/invite", "/members", "/organizations")
 
 
 def error(status: int, code: str, message: str) -> HTTPException:

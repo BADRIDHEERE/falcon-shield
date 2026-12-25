@@ -10,8 +10,10 @@ devices, scores it, runs investigations, and controls who may act.
 - Organizations that cannot see each other, six roles, invitations
 - A dashboard that shows only real data, and says "not connected" where there is none
 - A tamper-evident audit log written by the database
+- Device registration: Windows, macOS and Linux computers join through Wazuh with a
+  one-time code, after a named administrator has authorized them
 
-Device registration, event collection, monitoring and threat detection come next.
+Event collection, monitoring and threat detection come next.
 
 ## Start it
 
@@ -29,6 +31,20 @@ The first time, make yourself Super Administrator:
 
 Open the link it prints, choose **Register**, and scan the code with an authenticator
 app such as Google Authenticator. You then sign in once more with password and code.
+
+### Add devices
+
+Open **Devices**, register a computer, authorize it, and choose **Connect**. Run the
+command it shows on that computer. Only add computers that your organization owns or has
+written permission to monitor.
+
+At first only the computer that runs UCD can join. To let others join, start UCD with the
+address they can reach it at. This opens port 1517 on this computer:
+
+    ./start.sh 192.168.1.20
+
+If that address changes later, devices that already joined lose contact until they join
+again, so use a fixed address or a name.
 
 | To do this | Run |
 | --- | --- |
@@ -54,10 +70,10 @@ Never commit the `secrets` folder. Git already ignores it.
 | Folder | What is in it |
 | --- | --- |
 | `database` | PostgreSQL schema and rules, with tests |
-| `backend` | FastAPI service, with tests |
+| `backend` | FastAPI service and the collection service, with tests |
 | `web` | React app |
-| `deploy` | Dockerfiles, Caddy and Keycloak settings |
-| `e2e` | Browser test of the whole sign-in path |
+| `deploy` | Dockerfiles, Caddy, Keycloak and Wazuh settings |
+| `e2e` | Browser test of the whole path, from sign-in to a device that joins |
 
 ### Tests
 

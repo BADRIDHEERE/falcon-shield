@@ -86,10 +86,19 @@ class Org:
 
     def add_asset(self, env="production"):
         with As("ucd_api", self.id, self.admin) as c:
-            return c.execute(
-                "INSERT INTO assets (organization_id,kind,name,status,environment,authorized_by,authorized_at) "
-                "VALUES (%s,'linux','host','active',%s,%s,now()) RETURNING id",
-                (self.id, env, self.admin)).fetchone()[0]
+            asset = c.execute("INSERT INTO assets (organization_id,kind,name,environment) "
+                              "VALUES (%s,'linux','host',%s) RETURNING id", (self.id, env)).fetchone()[0]
+            c.execute("UPDATE assets SET status='active', authorized_by=%s, authorized_at=now() WHERE id=%s",
+                      (self.admin, asset))
+            return asset
+
+    def token(self, asset=None, user=None, lasts="1 hour"):
+        name = uuid.uuid4().hex
+        with As("ucd_api", self.id, user or self.admin) as c:
+            c.execute("INSERT INTO enrollment_tokens (organization_id,token_hash,asset_id,created_by,expires_at) "
+                      "VALUES (%s,%s,%s,%s,now()+%s::interval)",
+                      (self.id, hashlib.sha256(name.encode()).digest(), asset or self.asset, user or self.admin, lasts))
+        return name
 
     def request(self, type_="isolate_endpoint", user=None, role="ucd_api", kind="user", ip=None, asset="own"):
         user = user or self.analyst
@@ -196,34 +205,137 @@ def test_super_admin_role_cannot_read_security_data(a):
 
 
 # ---- device registration --------------------------------------------------
-def test_device_needs_a_named_authorizer(a):
-    with pytest.raises(INVALID), As("ucd_api", a.id, a.admin) as c:
-        c.execute("INSERT INTO assets (organization_id,kind,name,status) VALUES (%s,'linux','x','active')", (a.id,))
+COLLECTOR = "SELECT id FROM collectors WHERE kind='wazuh' AND organization_id IS NULL ORDER BY created_at LIMIT 1"
 
 
-def test_enrollment_token_works_once(a):
-    h = hashlib.sha256(os.urandom(32)).digest()
+def sync(name, number, enrolled="now()", seen="now()"):
+    """What the collection service does for one agent it found in Wazuh."""
+    with As("ucd_ingest") as c:
+        return c.execute(f"SELECT sync_agent(({COLLECTOR}),%s,%s,date_trunc('second',{enrolled}),'v5','{{}}',{seen})",
+                         (number, hashlib.sha256(name.encode()).digest())).fetchone()[0]
+
+
+def owner(number):
+    with As("ucd_ingest") as c:
+        return [r[0] for r in c.execute(f"SELECT asset_id FROM resolve_agent(({COLLECTOR}),%s)", (number,)).fetchall()]
+
+
+def joined(number):
+    at = su("SELECT enrolled_at FROM asset_agents WHERE external_agent_id=%s", (number,))[0][0]
+    return f"'{at.isoformat()}'::timestamptz"
+
+
+@pytest.fixture
+def number():
+    return uuid.uuid4().hex
+
+
+def test_device_starts_unauthorized_and_needs_a_named_authorizer(a):
+    for extra in ("'active',NULL,NULL", f"'active','{a.admin}',now()", f"'pending','{a.admin}',now()"):
+        with pytest.raises(DENIED), As("ucd_api", a.id, a.admin) as c:
+            c.execute("INSERT INTO assets (organization_id,kind,name,status,authorized_by,authorized_at) "
+                      f"VALUES (%s,'linux','x',{extra})", (a.id,))
     with As("ucd_api", a.id, a.admin) as c:
-        c.execute("INSERT INTO enrollment_tokens (organization_id,token_hash,asset_id,created_by,expires_at) "
-                  "VALUES (%s,%s,%s,%s,now()+interval '1 day')", (a.id, h, a.asset, a.admin))
-    with As("ucd_ingest") as c:
-        assert c.execute("SELECT * FROM consume_enrollment_token(%s)", (h,)).fetchall() == [(a.id, a.asset)]
-    with As("ucd_ingest") as c:
-        assert c.execute("SELECT * FROM consume_enrollment_token(%s)", (h,)).fetchall() == []
+        x = c.execute("INSERT INTO assets (organization_id,kind,name) VALUES (%s,'linux','x') RETURNING id",
+                      (a.id,)).fetchone()[0]
+    for by in (None, a.analyst):
+        with pytest.raises((DENIED, INVALID)), As("ucd_api", a.id, a.admin) as c:
+            c.execute("UPDATE assets SET status='active', authorized_by=%s, authorized_at=now() WHERE id=%s", (by, x))
 
 
-def test_agent_resolves_only_to_its_active_owner(a):
-    col = su("INSERT INTO collectors (kind,name) VALUES ('wazuh','shared') RETURNING id")[0][0]
-    with As("ucd_ingest", a.id) as c:
-        c.execute("INSERT INTO asset_agents (organization_id,asset_id,collector_id,external_agent_id) "
-                  "VALUES (%s,%s,%s,'001')", (a.id, a.asset, col))
-    with As("ucd_ingest") as c:
-        assert c.execute("SELECT organization_id FROM resolve_agent(%s,'001')", (col,)).fetchall() == [(a.id,)]
-        assert c.execute("SELECT * FROM resolve_agent(%s,'999')", (col,)).fetchall() == []
+def test_only_administrators_manage_devices(a):
+    for person in (a.analyst, a.responder, a.viewer, None):
+        with pytest.raises(DENIED), As("ucd_api", a.id, person) as c:
+            c.execute("INSERT INTO assets (organization_id,kind,name) VALUES (%s,'linux','x')", (a.id,))
+        with pytest.raises(DENIED), As("ucd_api", a.id, person) as c:
+            c.execute("UPDATE assets SET status='retired' WHERE id=%s", (a.asset,))
+    with pytest.raises(DENIED):
+        a.token(user=a.analyst)
+
+
+def test_authorization_is_final_history(a):
+    with pytest.raises(DENIED), As("ucd_api", a.id, a.admin) as c:
+        c.execute("UPDATE assets SET authorized_at=now()-interval '1 year' WHERE id=%s", (a.asset,))
     with As("ucd_api", a.id, a.admin) as c:
         c.execute("UPDATE assets SET status='retired' WHERE id=%s", (a.asset,))
-    with As("ucd_ingest") as c:
-        assert c.execute("SELECT * FROM resolve_agent(%s,'001')", (col,)).fetchall() == []
+    with pytest.raises(DENIED), As("ucd_api", a.id, a.admin) as c:
+        c.execute("UPDATE assets SET status='active' WHERE id=%s", (a.asset,))
+
+
+def test_no_code_for_a_device_that_is_not_authorized(a):
+    with As("ucd_api", a.id, a.admin) as c:
+        x = c.execute("INSERT INTO assets (organization_id,kind,name) VALUES (%s,'linux','x') RETURNING id",
+                      (a.id,)).fetchone()[0]
+    with pytest.raises(DENIED):
+        a.token(asset=x)
+
+
+def test_code_links_one_agent_once(a, number):
+    name = a.token()
+    assert sync(name, number) == "linked"
+    assert owner(number) == [a.asset]
+    assert sync(name, uuid.uuid4().hex) == "unknown"
+    with As("ucd_api", a.id, a.admin) as c:
+        assert c.execute("SELECT count(*) FROM audit_log WHERE action='device_connected' AND object_id=%s",
+                         (str(a.asset),)).fetchone() == (1,)
+
+
+def test_unknown_agent_is_refused_and_counted_once(number):
+    for _ in range(2):
+        assert sync("stranger", number) == "unknown"
+    assert owner(number) == []
+    assert su("SELECT count(*) FROM ingest_rejections WHERE external_agent_id=%s", (number,)) == [(1,)]
+
+
+def test_code_must_be_valid_when_the_device_joined(a, number):
+    assert sync(a.token(), number, enrolled="now()+interval '2 hours'") == "unknown"
+    assert sync(a.token(), number, enrolled="now()-interval '1 day'") == "unknown"
+    name = a.token()
+    with As("ucd_api", a.id, a.admin) as c:
+        c.execute("UPDATE enrollment_tokens SET revoked_at=now()")
+    assert sync(name, number) == "unknown"
+
+
+def test_known_agent_is_only_updated(a, number):
+    name = a.token()
+    assert sync(name, number) == "linked"
+    enrolled = joined(number)
+    assert sync(name, number, enrolled, "now()+interval '1 year'") == "known"
+    assert su("SELECT last_seen_at <= now() FROM asset_agents WHERE external_agent_id=%s", (number,)) == [(True,)]
+
+
+def test_retired_device_loses_its_agent(a, number):
+    name = a.token()
+    sync(name, number)
+    with As("ucd_api", a.id, a.admin) as c:
+        c.execute("UPDATE assets SET status='retired' WHERE id=%s", (a.asset,))
+    assert owner(number) == []
+    enrolled = joined(number)
+    assert sync(name, number, enrolled) == "remove"
+
+
+def test_reinstalled_device_replaces_its_old_agent(a, number):
+    old = uuid.uuid4().hex
+    first = a.token()
+    sync(first, old)
+    assert sync(a.token(), number) == "linked"
+    assert owner(number) == [a.asset] and owner(old) == []
+    enrolled = joined(old)
+    assert sync(first, old, enrolled) == "remove"
+
+
+def test_reused_agent_number_does_not_reach_the_old_device(a, b, number):
+    sync(a.token(), number)
+    assert sync("stranger", number, "now()+interval '1 minute'") == "unknown"
+    assert owner(number) == []
+    assert sync(b.token(), number, "now()+interval '2 minutes'") == "linked"
+    assert owner(number) == [b.asset]
+
+
+def test_collection_service_cannot_link_without_a_code(a):
+    with pytest.raises(DENIED), As("ucd_ingest", a.id) as c:
+        c.execute(f"INSERT INTO asset_agents (organization_id,asset_id,collector_id,external_agent_id) "
+                  f"VALUES (%s,%s,({COLLECTOR}),'001')", (a.id, a.asset))
 
 
 # ---- honest alerts --------------------------------------------------------
