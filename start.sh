@@ -17,6 +17,7 @@ done
 # Encryption key in the format the backend needs (32 random bytes, URL-safe base64).
 [ -s secrets/ucd_token_key ] || openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > secrets/ucd_token_key
 chmod 644 secrets/*
+chmod -R go+rX deploy   # Keycloak and PostgreSQL read their settings from here
 
 docker compose up --detach --build --wait web
 

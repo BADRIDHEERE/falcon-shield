@@ -6,5 +6,5 @@ COPY web .
 RUN npm run build
 
 FROM caddy:2-alpine
-COPY deploy/Caddyfile /etc/caddy/Caddyfile
-COPY --from=build /web/dist /srv
+COPY --chmod=644 deploy/Caddyfile /etc/caddy/Caddyfile
+COPY --chmod=755 --from=build /web/dist /srv
