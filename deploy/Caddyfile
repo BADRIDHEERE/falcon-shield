@@ -1,0 +1,63 @@
+{
+	admin off
+	auto_https disable_redirects
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+		}
+	}
+}
+
+(common) {
+	tls internal
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
+# The app
+https://localhost:8443 {
+	import common
+	request_body {
+		max_size 256KB
+	}
+	header {
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+		Cross-Origin-Opener-Policy same-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+	# Only Keycloak calls this one, inside the private network.
+	handle /api/auth/backchannel-logout {
+		respond 404
+	}
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		root * /srv
+		@files path /assets/*
+		header @files Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# Sign-in pages. Only what a person signing in needs; the rest of Keycloak stays hidden.
+https://localhost:8444 {
+	import common
+	@signin path /realms/ucd/* /resources/*
+	handle @signin {
+		reverse_proxy keycloak:8080
+	}
+	respond 404
+}
+
+# Keycloak administration. Keep this port closed to everyone but the server's owner.
+https://localhost:8445 {
+	import common
+	reverse_proxy keycloak:8080
+}
